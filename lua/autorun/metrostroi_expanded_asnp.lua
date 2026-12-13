@@ -22,7 +22,8 @@ end
 
 -- ASNP cab hardware exists independently from a map's track metadata. For
 -- mapless sandbox/testing maps, a content pack may explicitly allow MANUAL
--- station selection. Do not activate that mode when ANY pack fits this map.
+-- station selection. A matching route takes priority over a fallback of
+-- the same announcer family, not over unrelated announcers.
 function API.MatchesMap(pack)
     if not istable(pack) then return false end
     if not istable(pack.maps) then return true end
@@ -38,7 +39,7 @@ end
 function API.IsManualFallback(pack)
     if not istable(pack) or pack.manualAnyMap~=true then return false end
     for _,candidate in pairs(API.Packs) do
-        if API.MatchesMap(candidate) then return false end
+        if candidate.name==pack.name and API.MatchesMap(candidate) then return false end
     end
     return true
 end
@@ -49,10 +50,8 @@ end
 
 function API.DisplayName(pack)
     if not istable(pack) then return "" end
-    if API.IsManualFallback(pack) then
-        return (pack.name or "Custom ASNP").." [MANUAL: "..
-            (pack.lineName or "off-map").."]"
-    end
+    -- Keep one stable visible name and index on every map. Manual mode is
+    -- exposed in diagnostics rather than as a second announcer name.
     return pack.name or "Custom ASNP"
 end
 
@@ -202,6 +201,7 @@ else
         pack._serverAvailable=true
         pack.language=language
         PinServerIndex(id,pack)
+        if API.PatchTrainSpawners then API.PatchTrainSpawners() end
     end)
     local attempts=0
     timer.Create("MEXASNP_RequestServerState",3,0,function()
@@ -351,7 +351,16 @@ function API.TryRegister()
                     end
                 end
                 if not pack._applied or not matches then
-                    Metrostroi.AddANSPAnnouncer(RegisteredName(pack),sounds,routes)
+                    -- Update an existing slot explicitly, preserving its ID.
+                    -- Some Metrostroi forks append even when names match.
+                    if present then
+                        sounds.name=RegisteredName(pack)
+                        routes.name=RegisteredName(pack)
+                        Metrostroi.AnnouncementsASNP[present]=sounds
+                        Metrostroi.ASNPSetup[present]=routes
+                    else
+                        Metrostroi.AddANSPAnnouncer(RegisteredName(pack),sounds,routes)
+                    end
                     pack._applied=true
                 end
                 local canonical
@@ -863,7 +872,13 @@ local function CustomChoices(class,original,...)
     local managedNames={}
     for id,pack in pairs(API.Packs) do
         if RegisteredName(pack) then managedNames[RegisteredName(pack)]=true end
-        if pack.name then managedNames[pack.name]=true end
+        if pack.name then
+            managedNames[pack.name]=true
+            -- Hide the old manual-mode label left by previous MEX releases.
+            if pack.lineName then
+                managedNames[pack.name.." [MANUAL: "..pack.lineName.."]"]=true
+            end
+        end
         if IsActivePack(pack) then
             local idx=PackIndex(id,pack)
             if idx then
@@ -925,9 +940,9 @@ local function PatchOneSpawner(class,record)
         end
         local original=setting.MEXASNPOriginal or setting[4]
         if CLIENT and (isfunction(original) or istable(original))
-            and setting.MEXASNPWrappedVersion~=2 then
+            and setting.MEXASNPWrappedVersion~=3 then
             setting.MEXASNPOriginal=original
-            setting.MEXASNPWrappedVersion=2
+            setting.MEXASNPWrappedVersion=3
             setting[4]=function(...) return CustomChoices(class,original,...) end
             count=count+1
         end
@@ -956,7 +971,7 @@ local function PatchOneSpawner(class,record)
         table.insert(record.Spawner,entry)
         if CLIENT then
             entry.MEXASNPOriginal=entry[4]
-            entry.MEXASNPWrappedVersion=2
+            entry.MEXASNPWrappedVersion=3
             local original=entry[4]
             entry[4]=function(...) return CustomChoices(class,original,...) end
         end
