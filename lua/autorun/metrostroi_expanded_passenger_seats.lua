@@ -11,7 +11,7 @@ end
 MetrostroiPassengerSeats = MetrostroiPassengerSeats or {}
 local MPS = MetrostroiPassengerSeats
 
-MPS.Version = "0.2.1"
+MPS.Version = "0.2.2"
 
 -- Server-wide setting, replicated so the Utilities checkbox and seat prompts
 -- always reflect the server's state (even for non-admin players).
@@ -32,6 +32,21 @@ end
 function MPS.IsEnabled()
     local cvar = enabledConVar or GetConVar(ENABLED_CVAR_NAME)
     return not cvar or cvar:GetBool()
+end
+
+-- Metrostroi's stock client treats EVERY seat carrying "TrainEntity" as a
+-- driver's seat, including passenger pods. Keep that link intact (rendering
+-- and other Metrostroi features need it), but do not grant cab access.
+function MPS.IsPassengerPlayer(ply)
+    if not IsValid(ply) or not ply:IsPlayer() then return false end
+
+    local seat = ply:GetVehicle()
+    if not IsValid(seat) then return false end
+    if seat:GetNW2Bool("MPS.PassengerSeat", false) then return true end
+
+    -- Also protect native and third-party Metrostroi passenger seats.
+    return seat:GetNW2String("SeatType", "") == "passenger"
+        and IsValid(seat:GetNW2Entity("TrainEntity"))
 end
 
 -- The X positions come from the passenger-seat prototype that existed in the
@@ -229,6 +244,42 @@ end
 
 if SERVER then
     MPS.Seats = MPS.Seats or {}
+
+    -- These are the stock Metrostroi network entry points for mouse clicks,
+    -- touchscreen controls and keyboard binds (including the '=' announcer).
+    -- The base addon permits some door buttons from a passenger seat, and
+    -- MetrostroiBindPress has no seat permission check at all. Reject the
+    -- message BEFORE its original handler can act; never read its payload.
+    local CONTROL_MESSAGES = {
+        "metrostroi-cabin-button",
+        "metrostroi-panel-touch",
+        "MetrostroiBindPress",
+    }
+    MPS.ControlReceiverGuards = MPS.ControlReceiverGuards or {}
+
+    local function GuardCabinReceivers()
+        if not istable(net.Receivers) then return end
+
+        for _, name in ipairs(CONTROL_MESSAGES) do
+            local key = string.lower(name) -- net.Receive stores lowercase keys
+            local original = net.Receivers[key]
+            local oldGuard = MPS.ControlReceiverGuards[key]
+
+            if isfunction(original) and (not oldGuard or original ~= oldGuard.wrapper) then
+                local wrapper = function(len, ply)
+                    if MPS.IsPassengerPlayer(ply) then return end
+                    return original(len, ply)
+                end
+                MPS.ControlReceiverGuards[key] = { wrapper = wrapper }
+                net.Receive(name, wrapper)
+            end
+        end
+    end
+
+    -- The base entity can load after autorun files; recheck cheaply so this
+    -- also survives Lua refreshes or other addons replacing net receivers.
+    timer.Simple(0, GuardCabinReceivers)
+    timer.Create("MPS.GuardCabinReceivers", 1, 0, GuardCabinReceivers)
 
     local function RegisterSeat(train, cfg, x, side)
         if not MPS.IsEnabled() then return nil end
@@ -494,6 +545,32 @@ if SERVER then
 end
 
 if CLIENT then
+    -- The base client's cabin hook enables mouse controls for every
+    -- TrainEntity seat. Suppress passenger clicks locally as well, so they
+    -- cannot show pressed buttons or play predicted button effects.
+    MPS.ClientInputGuards = MPS.ClientInputGuards or {}
+
+    local function GuardCabinMouseHooks()
+        local hooks = hook.GetTable()
+        for _, eventName in ipairs({ "KeyPress", "KeyRelease" }) do
+            local current = hooks[eventName] and hooks[eventName]["metrostroi-cabin-buttons"]
+            local oldGuard = MPS.ClientInputGuards[eventName]
+
+            if isfunction(current) and (not oldGuard or current ~= oldGuard.wrapper) then
+                local original = current
+                local wrapper = function(ply, ...)
+                    if MPS.IsPassengerPlayer(ply) then return end
+                    return original(ply, ...)
+                end
+                MPS.ClientInputGuards[eventName] = { wrapper = wrapper }
+                hook.Add(eventName, "metrostroi-cabin-buttons", wrapper)
+            end
+        end
+    end
+
+    timer.Simple(0, GuardCabinMouseHooks)
+    timer.Create("MPS.GuardCabinMouseHooks", 1, 0, GuardCabinMouseHooks)
+
     hook.Add("PopulateToolMenu", "MPS.PopulatePassengerSeatUtilities", function()
         spawnmenu.AddToolMenuOption(
             "Utilities",
