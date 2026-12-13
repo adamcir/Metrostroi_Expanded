@@ -44,7 +44,7 @@ function API.IsManualFallback(pack)
 end
 
 function API.IsAvailable(pack)
-    return API.MatchesMap(pack) or API.IsManualFallback(pack)
+    return pack._serverAvailable == true or API.MatchesMap(pack) or API.IsManualFallback(pack)
 end
 
 function API.DisplayName(pack)
@@ -104,6 +104,8 @@ local function PinServerIndex(id,pack)
     -- all, or the same ID selecting a completely different Russian announcer.
     local network=API.ServerDefinitions[id]
     if network and istable(network.routes) and istable(network.sounds) then
+        network.routes.name=RegisteredName(pack)
+        network.sounds.name=RegisteredName(pack)
         Metrostroi.ASNPSetup[expected]=network.routes
         Metrostroi.AnnouncementsASNP[expected]=network.sounds
         pack.registeredID=expected
@@ -197,6 +199,7 @@ else
         end
         -- Do not retain an old 'en' fallback from a previous map/session.
         pack._registeredName=name
+        pack._serverAvailable=true
         pack.language=language
         PinServerIndex(id,pack)
     end)
@@ -293,8 +296,10 @@ function API.TryRegister()
             end
             if istable(routes) then
                 local present
-                for index,data in ipairs(Metrostroi.ASNPSetup) do
-                    if data.name==RegisteredName(pack) then present=index break end
+                for index,data in pairs(Metrostroi.ASNPSetup) do
+                    if isnumber(index) and index>0 and istable(data)
+                        and data.name==RegisteredName(pack)
+                        and (not present or index<present) then present=index end
                 end
                 -- Hot reload and saved spawner indexes may keep an older ASNP
                 -- route even after pack files were updated. Always compare the
@@ -349,12 +354,13 @@ function API.TryRegister()
                     Metrostroi.AddANSPAnnouncer(RegisteredName(pack),sounds,routes)
                     pack._applied=true
                 end
-                for index,data in ipairs(Metrostroi.ASNPSetup) do
-                    if data.name==RegisteredName(pack) then
-                        pack.registeredID=index
-                        break
-                    end
+                local canonical
+                for index,data in pairs(Metrostroi.ASNPSetup) do
+                    if isnumber(index) and index>0 and istable(data)
+                        and data.name==RegisteredName(pack)
+                        and (not canonical or index<canonical) then canonical=index end
                 end
+                pack.registeredID=canonical
                 PinServerIndex(id,pack)
             end
             end -- local registration is skipped once server config has arrived
@@ -845,24 +851,35 @@ local function IsCassetteFirst(class,options)
 end
 
 local function CustomChoices(class,original,...)
+    -- Native menus may already list our pack, sometimes under a stale local
+    -- index. Rebuild only the MEX entries, never renumber native voices.
     local base=isfunction(original) and original(...) or original
     local options=table.Copy(istable(base) and base or {})
     local legacy=IsCassetteFirst(class,options)
     if legacy and options[1]==nil then
         options[1]="RRI: Cassette announcer"
     end
+    local active={}
+    local managedNames={}
     for id,pack in pairs(API.Packs) do
+        if RegisteredName(pack) then managedNames[RegisteredName(pack)]=true end
+        if pack.name then managedNames[pack.name]=true end
         if IsActivePack(pack) then
             local idx=PackIndex(id,pack)
             if idx then
-                local sound=Metrostroi.AnnouncementsASNP[idx]
-                -- ASNP custom voices are intentionally valid for both
-                -- ordinary and RIU-filtered ASNP hardware, never RRI mode.
-                if not sound.riu and not sound.asnp then
-                    options[legacy and idx+1 or idx]=RegisteredName(pack)
-                end
+                local name=RegisteredName(pack)
+                local previous=active[name]
+                if not previous or idx<previous then active[name]=idx end
             end
         end
+    end
+    -- A server index can be different from a client's local index, so remove
+    -- every alias by name before adding the authoritative choice once.
+    for key,name in pairs(options) do
+        if managedNames[name] and not (legacy and key==1) then options[key]=nil end
+    end
+    for name,idx in pairs(active) do
+        options[legacy and idx+1 or idx]=name
     end
     return options
 end
@@ -885,22 +902,34 @@ local function PatchOneSpawner(class,record)
     if not istable(record) or not istable(record.Spawner) then return 0 end
     local found=false
     local count=0
-    for _,setting in ipairs(record.Spawner) do
+    local preferred
+    -- Prefer the original train's selector and its spawn callback (Ezh3
+    -- uses that callback to translate the RRI-offset index).
+    for i,setting in ipairs(record.Spawner) do
         if istable(setting) and setting[1]=="Announcer" and setting[3]=="List" then
-            found=true
-            local original=setting.MEXASNPOriginal or setting[4]
-            if isfunction(original) or istable(original) then
-                -- The selector itself is a client-side widget. The server
-                -- still runs the train's original setting[6] callback, so all
-                -- original spawn conversions and ASNP/RRI mode switches stay.
-                if CLIENT and not setting.MEXASNPOriginal then
-                    setting.MEXASNPOriginal=original
-                    setting[4]=function(...)
-                        return CustomChoices(class,original,...)
-                    end
-                    count=count+1
-                end
+            if not preferred or (record.Spawner[preferred].MEXASNPAdded and not setting.MEXASNPAdded) then
+                preferred=i
             end
+        end
+    end
+    if preferred then
+        local setting=record.Spawner[preferred]
+        found=true
+        for i=#record.Spawner,1,-1 do
+            local duplicate=record.Spawner[i]
+            if i~=preferred and istable(duplicate) and duplicate[1]=="Announcer"
+                and duplicate[3]=="List" then
+                table.remove(record.Spawner,i)
+                count=count+1
+            end
+        end
+        local original=setting.MEXASNPOriginal or setting[4]
+        if CLIENT and (isfunction(original) or istable(original))
+            and setting.MEXASNPWrappedVersion~=2 then
+            setting.MEXASNPOriginal=original
+            setting.MEXASNPWrappedVersion=2
+            setting[4]=function(...) return CustomChoices(class,original,...) end
+            count=count+1
         end
     end
     if not found and SupportsASNP(class) then
@@ -923,9 +952,11 @@ local function PatchOneSpawner(class,record)
                 return opts
             end,
         }
+        entry.MEXASNPAdded=true
         table.insert(record.Spawner,entry)
         if CLIENT then
             entry.MEXASNPOriginal=entry[4]
+            entry.MEXASNPWrappedVersion=2
             local original=entry[4]
             entry[4]=function(...) return CustomChoices(class,original,...) end
         end
